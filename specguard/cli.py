@@ -249,6 +249,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_dash.add_argument("--port", type=int, default=3000, help="Port to serve dashboard (default: 3000)")
 
+    p_demo = sub.add_parser("demo", help="Run an interactive end-to-end demo with all 3 verification stages")
+    p_demo.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_demo.add_argument("--port", type=int, default=3000, help="Port to serve dashboard (default: 3000)")
+    p_demo.add_argument("--no-dashboard", action="store_true", help="Print terminal report without starting HTTP server")
+
     return parser
 
 
@@ -299,6 +304,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             pass
         finally:
             server.server_close()
+        return 0
+
+    if args.command == "demo":
+        from specguard.demo import run_demo
+
+        run_demo(serve_dashboard=not args.no_dashboard, host=args.host, port=args.port)
         return 0
 
     return 2

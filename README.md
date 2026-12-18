@@ -4,7 +4,7 @@
 
 SpecGuard acts as a deterministic verification gate for Python code changes before merge.
 
-## Architecture (Milestones 1–4 Complete)
+## Architecture
 1. **AST Diff Extraction (`specguard.differ`)**: Extracts modified Python functions from `git diff` or file pairs while ignoring comment/whitespace-only edits.
 2. **Type-Inference Fuzzer (`specguard.type_inference` + `specguard.fuzzer`)**: Infers parameter types from annotations, defaults, AST usage, and parameter names, generates adversarial inputs with Hypothesis, and shrinks failures down to minimal reproducing counterexamples.
 3. **Resource-Capped Subprocess Sandbox (`specguard.sandbox`)**: Executes old and new function versions in isolated subprocesses with per-call timeouts and memory caps.
@@ -21,15 +21,30 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 
+# One-command interactive demo (runs all 3 stages + opens dashboard at http://127.0.0.1:3000)
+specguard demo
+
 # Run verification on a git repo
 specguard verify --repo . --base main --head WORKTREE
 
 # Compare two files directly
 specguard verify-files old.py new.py
 
-# Launch the 3-panel web dashboard
+# Launch the 3-panel web dashboard for an existing repo
 specguard dashboard --repo . --port 3000
 
 # Run full test suite
 python -m unittest discover -s tests -v
 ```
+
+## Docker & AWS Deployment Architecture
+Build and run the containerized demo locally or on **AWS ECS Fargate / EC2**:
+
+```bash
+docker build -t specguard .
+docker run -p 3000:3000 specguard
+```
+
+- **AWS ECS Fargate / EC2**: Runs the isolated verification worker and dashboard container with least-privilege IAM task roles.
+- **AWS S3**: Archives counterexample reports and AST graph snapshots.
+- **AWS RDS (PostgreSQL)**: Stores verification run history and benchmarks query plans against scaled tables.
