@@ -187,7 +187,14 @@ def _shrink_counterexample(
     return best_input, best_old, best_new
 
 
-_INCONCLUSIVE_EXCEPTIONS = {"SandboxCrash", "Unsupported", "ModuleNotFoundError", "ImportError"}
+_INCONCLUSIVE_EXCEPTIONS = {
+    "SandboxCrash",
+    "Unsupported",
+    "ModuleNotFoundError",
+    "ImportError",
+    "PermissionError",
+    "FileNotFoundError",
+}
 
 
 def _check_inconclusive(outcomes: List[ExecutionOutcome]) -> Optional[str]:

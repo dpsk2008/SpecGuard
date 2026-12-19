@@ -6,6 +6,7 @@ import ast
 import atexit
 import copy
 import io
+import os
 import shutil
 import subprocess
 import tarfile
@@ -139,6 +140,13 @@ def _export_tree(repo_dir: Path, ref: str) -> str:
                 tf.extractall(tmp, filter="data")
             else:
                 tf.extractall(tmp)
+    # Ensure non-root container users (e.g. 65534:65534 in Docker) can read exported trees on Linux
+    for root_dir, dirs, files in os.walk(tmp):
+        os.chmod(root_dir, 0o755)
+        for d in dirs:
+            os.chmod(os.path.join(root_dir, d), 0o755)
+        for f in files:
+            os.chmod(os.path.join(root_dir, f), 0o644)
     return tmp
 
 

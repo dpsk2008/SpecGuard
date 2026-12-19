@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -293,8 +294,10 @@ class DockerSandboxRunner:
 
         with tempfile.TemporaryDirectory(prefix="specguard_dkr_") as tmpdir:
             tmp_path = Path(tmpdir)
+            os.chmod(tmp_path, 0o755)
             worker_file = tmp_path / "worker.py"
             worker_file.write_text(_WORKER_SCRIPT, encoding="utf-8")
+            os.chmod(worker_file, 0o644)
 
             if root and rel_path:
                 tree_dir = Path(root)
@@ -302,8 +305,11 @@ class DockerSandboxRunner:
             else:
                 tree_dir = tmp_path / "tree"
                 tree_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(tree_dir, 0o755)
                 target_rel = "target_mod.py"
-                (tree_dir / target_rel).write_text(module_source, encoding="utf-8")
+                target_file = tree_dir / target_rel
+                target_file.write_text(module_source, encoding="utf-8")
+                os.chmod(target_file, 0o644)
 
             payload = {
                 "module_path": f"/work/{target_rel}",
