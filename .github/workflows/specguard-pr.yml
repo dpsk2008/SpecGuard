@@ -4,8 +4,11 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  specguard-verify:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,8 +26,36 @@ jobs:
           pip install -e .
 
       - name: Run SpecGuard Differential & SQL Gate
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
-          specguard verify --repo . --base origin/${{ github.base_ref }} --head HEAD
+          specguard verify --repo . --base origin/${{ github.base_ref }} --head HEAD --json > report.json
+          specguard verify --repo . --base origin/${{ github.base_ref }} --head HEAD --markdown >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: specguard-report
+          path: report.json
+
+  explain:
+    needs: verify
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install SpecGuard from main
+        run: pip install 'git+https://github.com/dpsk2008/SpecGuard@main'
+
+      - name: Download verification report
+        uses: actions/download-artifact@v4
+        with:
+          name: specguard-report
+
+      - name: Triage intent safely
+        run: specguard explain report.json --event "$GITHUB_EVENT_PATH" >> "$GITHUB_STEP_SUMMARY"

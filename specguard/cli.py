@@ -10,10 +10,12 @@ from typing import Any, Dict, List, Optional
 
 from specguard.ai_explainer import explain_report
 from specguard.call_graph import RepoCallGraph, analyze_blast_radius
+from specguard.config import load_config
 from specguard.dashboard import create_dashboard_server
-from specguard.differ import diff_git_repo, diff_sources
+from specguard.differ import diff_git_repo, diff_sources, find_removed_in_git_repo
 from specguard.fuzzer import verify_function_diff
-from specguard.models import FunctionDiff, VerificationReport
+from specguard.intent import triage_report_dict
+from specguard.models import ContractBreak, FunctionDiff, VerificationReport
 from specguard.sql_analyzer import analyze_diffs_for_sql
 from specguard.storage import HistoryStore
 
@@ -26,7 +28,7 @@ def _format_outcome(outcome_dict: Dict[str, Any]) -> str:
     return f"raises {outcome_dict['exception_type']}: {outcome_dict['exception_message']}"
 
 
-def _report_to_dict(report: VerificationReport) -> Dict[str, Any]:
+def _report_to_dict(report: VerificationReport, call_graph: Optional[RepoCallGraph] = None) -> Dict[str, Any]:
     results = []
     for r in report.results:
         item: Dict[str, Any] = {
@@ -36,6 +38,9 @@ def _report_to_dict(report: VerificationReport) -> Dict[str, Any]:
             "inputs_tested": r.inputs_tested,
             "duration_ms": r.duration_ms,
             "passed": r.passed,
+            "accepted": r.accepted,
+            "inconclusive_reason": r.inconclusive_reason,
+            "seed": r.seed,
         }
         if r.counterexample is not None:
             cx = r.counterexample
@@ -72,6 +77,7 @@ def _report_to_dict(report: VerificationReport) -> Dict[str, Any]:
                         "handles_exception": c.handles_exception,
                         "is_entrypoint": c.is_entrypoint,
                         "risk_level": c.risk_level,
+                        "confidence": c.confidence,
                     }
                     for c in br.callers
                 ],
@@ -91,8 +97,27 @@ def _report_to_dict(report: VerificationReport) -> Dict[str, Any]:
         "head_ref": report.head_ref,
         "passed": report.passed,
         "failure_count": report.failure_count,
+        "inconclusive_count": report.inconclusive_count,
+        "call_graph_coverage": (
+            {
+                "resolved": call_graph.calls_resolved,
+                "total": call_graph.calls_total,
+                "coverage_pct": call_graph.coverage_pct,
+            }
+            if call_graph is not None
+            else None
+        ),
         "ai_summary": report.ai_summary,
         "results": results,
+        "contract_breaks": [
+            {
+                "kind": cb.kind,
+                "function_id": cb.function_id,
+                "detail": cb.detail,
+                "affected_callers": cb.affected_callers,
+            }
+            for cb in report.contract_breaks
+        ],
         "sql_findings": [
             {
                 "file_path": f.file_path,
@@ -114,7 +139,7 @@ def _report_to_dict(report: VerificationReport) -> Dict[str, Any]:
     }
 
 
-def _print_report(report: VerificationReport) -> None:
+def _print_report(report: VerificationReport, call_graph: Optional[RepoCallGraph] = None) -> None:
     if not report.results:
         print("SpecGuard: No modified Python functions detected.")
         print("VERDICT: PASSED (0 regressions) | Exit Code 0")
@@ -125,11 +150,19 @@ def _print_report(report: VerificationReport) -> None:
     print(f"[1/1] Differential Sandbox Fuzzer ({total_inputs} inputs across {len(report.results)} function(s) in {total_ms / 1000:.2f}s)")
 
     for r in report.results:
-        if r.passed:
-            print(f"  ✓ PASSED {r.file_path} :: {r.qualname} ({r.inputs_tested} inputs, {r.duration_ms:.1f}ms)")
+        seed_info = f" seed={r.seed}" if r.seed is not None else ""
+        if r.inconclusive_reason is not None:
+            print(f"  ? INCONCLUSIVE {r.file_path} :: {r.qualname} ({r.inconclusive_reason}){seed_info}")
+        elif r.accepted:
+            print(f"  ✓ ACCEPTED {r.file_path} :: {r.qualname}{seed_info} (listed in .specguard.json)")
+            if r.counterexample is not None:
+                args_str = ", ".join(f"{k}={v!r}" for k, v in r.counterexample.inputs.items())
+                print(f"    └─ Accepted Counterexample: {args_str}")
+        elif r.passed:
+            print(f"  ✓ PASSED {r.file_path} :: {r.qualname} ({r.inputs_tested} inputs, {r.duration_ms:.1f}ms){seed_info}")
         else:
             cx = r.counterexample
-            print(f"  ✗ REGRESSION DETECTED in {r.file_path} :: {r.qualname}")
+            print(f"  ✗ REGRESSION DETECTED in {r.file_path} :: {r.qualname}{seed_info}")
             if cx is not None:
                 args_str = ", ".join(f"{k}={v!r}" for k, v in cx.inputs.items())
                 print(f"    ├─ Minimal Counterexample: {args_str}")
@@ -149,6 +182,11 @@ def _print_report(report: VerificationReport) -> None:
     has_graph = any(r.blast_radius is not None for r in report.results)
     if has_graph:
         print("\n[2/2] Cross-Module Call Graph & Blast Radius")
+        if call_graph is not None:
+            print(
+                f"  Call graph coverage: {call_graph.calls_resolved}/{call_graph.calls_total} "
+                f"calls resolved ({call_graph.coverage_pct}%)"
+            )
         for r in report.results:
             br = r.blast_radius
             if br is None:
@@ -160,15 +198,23 @@ def _print_report(report: VerificationReport) -> None:
             for caller in br.callers:
                 tag = "HANDLED" if caller.handles_exception else caller.risk_level
                 entry_note = " [ENTRYPOINT]" if caller.is_entrypoint else ""
+                conf_note = " (possible)" if caller.confidence == "low" else ""
                 print(
                     f"    ├─ {caller.file_path} :: {caller.qualname} "
-                    f"(hop={caller.hop_distance}, {tag}{entry_note})"
+                    f"(hop={caller.hop_distance}, {tag}{entry_note}){conf_note}"
                 )
             for cb in br.contract_breaks:
                 print(f"    ⚠ CONTRACT BREAK [{cb.kind}]: {cb.detail}")
 
+    if report.contract_breaks:
+        print("\n[Contract Breaks — Removed Functions]")
+        for cb in report.contract_breaks:
+            print(f"  ✗ {cb.kind}: {cb.function_id} — {cb.detail}")
+            for caller in cb.affected_callers:
+                print(f"    └─ broken caller: {caller}")
+
     if report.sql_findings:
-        print("\n[3/3] SQL Scale-Cliff Simulator")
+        print("\n[3/3] SQL Scale-Cliff Simulator (SQLite only)")
         for f in report.sql_findings:
             icon = "✗ SCALE CLIFF DETECTED" if f.severity == "CRITICAL" else ("⚠ WARNING" if f.severity == "WARNING" else "✓ INDEXED QUERY")
             print(f"  {icon} in {f.file_path} :: {f.function_name}()")
@@ -188,6 +234,51 @@ def _print_report(report: VerificationReport) -> None:
         print(f"\nVERDICT: BLOCKED ({report.failure_count} Critical Failure(s)) | Exit Code 1")
 
 
+def _print_markdown(report: VerificationReport) -> None:
+    verdict = "PASSED" if report.passed else f"BLOCKED ({report.failure_count} Critical Failure(s))"
+    print(f"## SpecGuard Verification Report — {verdict}\n")
+    print(f"Comparing `{report.base_ref}` -> `{report.head_ref}`\n")
+    print("### Function Verification")
+    print("| Function | Status | Inputs | Seed | Detail |")
+    print("| --- | --- | --- | --- | --- |")
+    for r in report.results:
+        fn = f"`{r.file_path}::{r.qualname}`"
+        if r.inconclusive_reason is not None:
+            status = "INCONCLUSIVE"
+            detail = r.inconclusive_reason
+        elif r.accepted:
+            status = "ACCEPTED"
+            detail = "Accepted in `.specguard.json`"
+        elif r.passed:
+            status = "PASSED"
+            detail = "No divergence"
+        else:
+            status = "FAILED"
+            if r.counterexample is not None:
+                args_str = ", ".join(f"{k}={v!r}" for k, v in r.counterexample.inputs.items())
+                detail = f"`{args_str}` ({r.counterexample.mismatch_kind})"
+            else:
+                detail = "Regression"
+        print(f"| {fn} | {status} | {r.inputs_tested} | {r.seed or ''} | {detail} |")
+
+    br_rows = [r for r in report.results if r.blast_radius and r.blast_radius.callers]
+    if br_rows:
+        print("\n### Cross-Module Blast Radius")
+        print("| Target | Caller | Hop | Risk |")
+        print("| --- | --- | --- | --- |")
+        for r in br_rows:
+            assert r.blast_radius is not None
+            for c in r.blast_radius.callers:
+                print(f"| `{r.qualname}` | `{c.caller_id}` | {c.hop_distance} | {c.risk_level} |")
+
+    if report.sql_findings:
+        print("\n### SQL Scale-Cliff Simulator (SQLite only)")
+        print("| Function | Table | Plan | Severity |")
+        print("| --- | --- | --- | --- |")
+        for f in report.sql_findings:
+            print(f"| `{f.function_name}` | `{f.table_name}` | `{f.plan_summary}` | {f.severity} |")
+
+
 def _run_diffs(
     diffs: List[FunctionDiff],
     base_ref: str,
@@ -196,13 +287,37 @@ def _run_diffs(
     timeout_s: int,
     seed: Optional[int],
     as_json: bool,
+    as_markdown: bool = False,
     call_graph: Optional[RepoCallGraph] = None,
     repo_path: Optional[Path] = None,
     save_history: bool = False,
+    fail_on_inconclusive: bool = False,
+    removed_breaks: Optional[List[ContractBreak]] = None,
+    sandbox_mode: str = "auto",
+    docker_image: str = "python:3.12-slim",
 ) -> int:
+    from specguard.sandbox import make_sandbox
+
+    _, actual_mode = make_sandbox(mode=sandbox_mode, per_call_timeout_s=timeout_s, image=docker_image)
+    if diffs and actual_mode == "local" and not as_json and not as_markdown:
+        print("WARNING: running PR code WITHOUT container isolation.")
+
+    cfg = load_config(repo_path)
     report = VerificationReport(base_ref=base_ref, head_ref=head_ref)
+    if removed_breaks:
+        report.contract_breaks.extend(removed_breaks)
     for diff in diffs:
-        result = verify_function_diff(diff, max_examples=max_examples, timeout_s=timeout_s, seed=seed)
+        result = verify_function_diff(
+            diff,
+            max_examples=max_examples,
+            timeout_s=timeout_s,
+            seed=seed,
+            sandbox_mode=actual_mode,
+            docker_image=docker_image,
+        )
+        target_id = f"{diff.file_path}::{diff.qualname}"
+        if not result.passed and result.inconclusive_reason is None and target_id in cfg.accept:
+            result.accepted = True
         if call_graph is not None:
             result.blast_radius = analyze_blast_radius(call_graph, diff, verification_result=result)
         report.results.append(result)
@@ -212,14 +327,20 @@ def _run_diffs(
 
     if save_history and repo_path is not None:
         store = HistoryStore(repo_path / ".specguard" / "history.db")
-        store.save_run(report, _report_to_dict(report))
+        store.save_run(report, _report_to_dict(report, call_graph=call_graph))
 
     if as_json:
-        print(json.dumps(_report_to_dict(report), indent=2))
+        print(json.dumps(_report_to_dict(report, call_graph=call_graph), indent=2))
+    elif as_markdown:
+        _print_markdown(report)
     else:
-        _print_report(report)
+        _print_report(report, call_graph=call_graph)
 
-    return 0 if report.passed else 1
+    if not report.passed:
+        return 1
+    if fail_on_inconclusive and report.inconclusive_count > 0:
+        return 2
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -234,6 +355,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--timeout", type=int, default=2, help="Per-call sandbox timeout in seconds")
     p_verify.add_argument("--seed", type=int, default=None, help="Optional Hypothesis random seed")
     p_verify.add_argument("--no-save", action="store_true", help="Do not persist run to .specguard/history.db")
+    p_verify.add_argument("--fail-on-inconclusive", action="store_true", help="Exit 2 if any function is INCONCLUSIVE")
+    p_verify.add_argument("--sandbox", choices=["auto", "docker", "local"], default="auto", help="Sandbox backend")
+    p_verify.add_argument("--image", default="python:3.12-slim", help="Docker image for --sandbox docker")
+    p_verify.add_argument("--markdown", action="store_true", help="Output Markdown report")
     p_verify.add_argument("--json", action="store_true", help="Output JSON report")
 
     p_files = sub.add_parser("verify-files", help="Compare two Python files directly")
@@ -242,6 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_files.add_argument("--max-examples", type=int, default=200, help="Max fuzzing inputs per function")
     p_files.add_argument("--timeout", type=int, default=2, help="Per-call sandbox timeout in seconds")
     p_files.add_argument("--seed", type=int, default=None, help="Optional Hypothesis random seed")
+    p_files.add_argument("--fail-on-inconclusive", action="store_true", help="Exit 2 if any function is INCONCLUSIVE")
     p_files.add_argument("--json", action="store_true", help="Output JSON report")
 
     p_dash = sub.add_parser("dashboard", help="Launch the 3-panel interactive web dashboard")
@@ -254,6 +380,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--port", type=int, default=3000, help="Port to serve dashboard (default: 3000)")
     p_demo.add_argument("--no-dashboard", action="store_true", help="Print terminal report without starting HTTP server")
 
+    p_explain = sub.add_parser("explain", help="Classify PR intent for failures in report.json")
+    p_explain.add_argument("report_json", help="Path to report.json produced by specguard verify --json")
+    p_explain.add_argument("--event", required=True, help="Path to GitHub event JSON containing pull_request")
+    p_explain.add_argument("--trust-intent", action="store_true", help="Allow LLM 'intended' verdict to accept failures")
+
     return parser
 
 
@@ -263,6 +394,27 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "verify":
         diffs = diff_git_repo(args.repo, base_ref=args.base, head_ref=args.head)
+        removed, old_root, changed_files = find_removed_in_git_repo(args.repo, base_ref=args.base, head_ref=args.head)
+        removed_breaks: List[ContractBreak] = []
+        if removed and old_root:
+            import networkx as nx
+
+            old_graph = RepoCallGraph.from_repo(old_root)
+            for rel_path, qualname in removed:
+                target_id = f"{rel_path}::{qualname}"
+                if target_id in old_graph.nx_graph:
+                    callers = sorted(nx.ancestors(old_graph.nx_graph, target_id))
+                    if callers:
+                        has_external = any(c.split("::")[0] not in changed_files for c in callers)
+                        sev = "HIGH" if has_external else "MEDIUM"
+                        removed_breaks.append(
+                            ContractBreak(
+                                kind="function_removed",
+                                function_id=target_id,
+                                detail=f"Removed function still referenced by {len(callers)} caller(s) [{sev}]",
+                                affected_callers=callers,
+                            )
+                        )
         call_graph = RepoCallGraph.from_repo(args.repo) if diffs else None
         return _run_diffs(
             diffs,
@@ -272,9 +424,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             timeout_s=args.timeout,
             seed=args.seed,
             as_json=args.json,
+            as_markdown=args.markdown,
             call_graph=call_graph,
             repo_path=Path(args.repo).resolve(),
             save_history=not args.no_save,
+            fail_on_inconclusive=args.fail_on_inconclusive,
+            removed_breaks=removed_breaks,
+            sandbox_mode=args.sandbox,
+            docker_image=args.image,
         )
 
     if args.command == "verify-files":
@@ -293,6 +450,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             timeout_s=args.timeout,
             seed=args.seed,
             as_json=args.json,
+            fail_on_inconclusive=args.fail_on_inconclusive,
         )
 
     if args.command == "dashboard":
@@ -311,6 +469,23 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         run_demo(serve_dashboard=not args.no_dashboard, host=args.host, port=args.port)
         return 0
+
+    if args.command == "explain":
+        rep = json.loads(Path(args.report_json).read_text(encoding="utf-8"))
+        ev = json.loads(Path(args.event).read_text(encoding="utf-8"))
+        pr = ev.get("pull_request", {})
+        triaged = triage_report_dict(
+            rep,
+            pr_title=str(pr.get("title", "")),
+            pr_body=str(pr.get("body", "")),
+            trust_intent=args.trust_intent,
+        )
+        print("## SpecGuard Intent Triage\n")
+        for r in triaged.get("results", []):
+            if "intent_triage" in r:
+                t = r["intent_triage"]
+                print(f"- `{r['file_path']}::{r['qualname']}`: **{t['verdict']}** — {t['reason']}")
+        return 0 if triaged.get("passed") else 1
 
     return 2
 

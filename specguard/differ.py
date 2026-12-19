@@ -3,29 +3,39 @@
 from __future__ import annotations
 
 import ast
+import atexit
+import copy
+import io
+import shutil
 import subprocess
+import tarfile
+import tempfile
+from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from specguard.models import FunctionDiff
 from specguard.type_inference import infer_function_params
 
 
-def _extract_functions(source: str) -> Dict[str, Tuple[ast.FunctionDef, str]]:
-    """Parse Python source into a mapping of qualname -> (FunctionDef, normalized_source)."""
+_FUNC_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _extract_functions(source: str) -> Dict[str, Tuple[ast.AST, str]]:
+    """Parse Python source into a mapping of qualname -> (FunctionDef|AsyncFunctionDef, normalized_source)."""
     tree = ast.parse(source)
     lines = source.splitlines()
-    functions: Dict[str, Tuple[ast.FunctionDef, str]] = {}
+    functions: Dict[str, Tuple[ast.AST, str]] = {}
 
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef):
+        if isinstance(node, _FUNC_NODES):
             segment = ast.get_source_segment(source, node)
             if segment is None:
                 segment = "\n".join(lines[node.lineno - 1 : node.end_lineno])
             functions[node.name] = (node, segment)
         elif isinstance(node, ast.ClassDef):
             for item in node.body:
-                if isinstance(item, ast.FunctionDef):
+                if isinstance(item, _FUNC_NODES):
                     qualname = f"{node.name}.{item.name}"
                     segment = ast.get_source_segment(source, item)
                     if segment is None:
@@ -35,9 +45,24 @@ def _extract_functions(source: str) -> Dict[str, Tuple[ast.FunctionDef, str]]:
     return functions
 
 
-def _ast_equivalent(node_a: ast.FunctionDef, node_b: ast.FunctionDef) -> bool:
+def _strip_docstring(node: ast.AST) -> ast.AST:
+    n = copy.deepcopy(node)
+    b = getattr(n, "body", None)
+    if b and isinstance(b[0], ast.Expr) and isinstance(b[0].value, ast.Constant) and isinstance(b[0].value.value, str):
+        n.body = b[1:] or [ast.Pass()]  # type: ignore[attr-defined]
+    return n
+
+
+def _ast_equivalent(node_a: ast.AST, node_b: ast.AST) -> bool:
     """Compare two FunctionDef ASTs ignoring whitespace and docstrings/comments."""
-    return ast.unparse(node_a) == ast.unparse(node_b)
+    return ast.unparse(_strip_docstring(node_a)) == ast.unparse(_strip_docstring(node_b))
+
+
+def find_removed(old_source: str, new_source: str) -> List[str]:
+    """Return qualnames of functions present in old_source but removed in new_source."""
+    old_funcs = _extract_functions(old_source)
+    new_funcs = _extract_functions(new_source)
+    return sorted(q for q in old_funcs if q not in new_funcs)
 
 
 def diff_sources(old_source: str, new_source: str, file_path: str = "<memory>") -> List[FunctionDiff]:
@@ -97,6 +122,26 @@ def _git_show_file(repo_dir: Path, ref: str, rel_path: str) -> Optional[str]:
     return proc.stdout
 
 
+def _export_tree(repo_dir: Path, ref: str) -> str:
+    tmp = tempfile.mkdtemp(prefix="specguard_tree_")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
+    if ref == "WORKTREE":
+        shutil.copytree(
+            repo_dir,
+            tmp,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".git", ".venv", "venv", "node_modules", "__pycache__", ".specguard"),
+        )
+    else:
+        data = subprocess.run(["git", "archive", ref], cwd=str(repo_dir), capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(tmp, filter="data")
+            else:
+                tf.extractall(tmp)
+    return tmp
+
+
 def diff_git_repo(repo_path: str | Path, base_ref: str = "HEAD", head_ref: str = "WORKTREE") -> List[FunctionDiff]:
     """Extract all modified Python function diffs between base_ref and head_ref."""
     repo_dir = Path(repo_path).resolve()
@@ -107,6 +152,11 @@ def diff_git_repo(repo_path: str | Path, base_ref: str = "HEAD", head_ref: str =
         changed_raw = _run_git(repo_dir, ["diff", "--name-only", base_ref, head_ref])
 
     changed_py_files = [line.strip() for line in changed_raw.splitlines() if line.strip().endswith(".py")]
+    if not changed_py_files:
+        return []
+
+    old_root = _export_tree(repo_dir, base_ref)
+    new_root = _export_tree(repo_dir, head_ref)
     all_diffs: List[FunctionDiff] = []
 
     for rel_path in changed_py_files:
@@ -114,6 +164,36 @@ def diff_git_repo(repo_path: str | Path, base_ref: str = "HEAD", head_ref: str =
         new_src = _git_show_file(repo_dir, head_ref, rel_path)
         if old_src is None or new_src is None:
             continue
-        all_diffs.extend(diff_sources(old_src, new_src, file_path=rel_path))
+        file_diffs = diff_sources(old_src, new_src, file_path=rel_path)
+        all_diffs.extend(replace(d, old_root=old_root, new_root=new_root) for d in file_diffs)
 
     return all_diffs
+
+
+def find_removed_in_git_repo(
+    repo_path: str | Path,
+    base_ref: str = "HEAD",
+    head_ref: str = "WORKTREE",
+) -> Tuple[List[Tuple[str, str]], Optional[str], Set[str]]:
+    """Return ([(file_path, qualname), ...], old_root, changed_py_files) for removed functions."""
+    repo_dir = Path(repo_path).resolve()
+    if head_ref == "WORKTREE":
+        changed_raw = _run_git(repo_dir, ["diff", "--name-only", base_ref])
+    else:
+        changed_raw = _run_git(repo_dir, ["diff", "--name-only", base_ref, head_ref])
+
+    changed_py_files = {line.strip() for line in changed_raw.splitlines() if line.strip().endswith(".py")}
+    if not changed_py_files:
+        return [], None, set()
+
+    removed: List[Tuple[str, str]] = []
+    for rel_path in sorted(changed_py_files):
+        old_src = _git_show_file(repo_dir, base_ref, rel_path)
+        new_src = _git_show_file(repo_dir, head_ref, rel_path)
+        if old_src is None or new_src is None:
+            continue
+        for qualname in find_removed(old_src, new_src):
+            removed.append((rel_path, qualname))
+
+    old_root = _export_tree(repo_dir, base_ref) if removed else None
+    return removed, old_root, changed_py_files

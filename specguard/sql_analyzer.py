@@ -198,8 +198,9 @@ def analyze_sql_query(
 
     norm_sql, param_count = _normalize_for_sqlite(query_sql)
     repo_tables, repo_indexes = _collect_repo_ddl(repo_path)
+    schema_known = table_name.lower() in repo_tables
 
-    if table_name.lower() in repo_tables:
+    if schema_known:
         create_table_sql = repo_tables[table_name.lower()]
         # Extract column names from repo DDL or fallback to where_cols
         inner = create_table_sql[create_table_sql.index("(") + 1 : create_table_sql.rindex(")")]
@@ -243,10 +244,15 @@ def analyze_sql_query(
     severity = "OK"
 
     if large_full_scan and where_cols:
-        severity = "CRITICAL"
         cols_str = ", ".join(where_cols)
         idx_name = f"idx_{table_name}_{'_'.join(where_cols)}"
-        suggested_index = f"CREATE INDEX {idx_name} ON {table_name}({cols_str});"
+        if schema_known:
+            severity = "CRITICAL"
+            suggested_index = f"CREATE INDEX {idx_name} ON {table_name}({cols_str});"
+        else:
+            severity = "WARNING"
+            large_plan = f"{large_plan} (schema unknown, cannot know existing indexes)"
+            suggested_index = f"CREATE INDEX {idx_name} ON {table_name}({cols_str});"
     elif large_full_scan:
         severity = "WARNING"
 
@@ -273,11 +279,14 @@ def analyze_diffs_for_sql(
     small_rows: int = 100,
     large_rows: int = 20_000,
 ) -> List[QueryFinding]:
-    """Scan all modified functions for SQL queries and run scale-cliff simulations."""
+    """Scan modified functions for newly added or changed SQL queries (skipping unchanged ones)."""
     findings: List[QueryFinding] = []
     for diff in diffs:
-        queries = extract_sql_queries(diff.new_module_source, function_name=diff.function_name)
-        for q in queries:
+        old_queries = set(extract_sql_queries(diff.old_module_source, function_name=diff.function_name))
+        new_queries = extract_sql_queries(diff.new_module_source, function_name=diff.function_name)
+        for q in new_queries:
+            if q in old_queries:
+                continue
             finding = analyze_sql_query(
                 q,
                 file_path=diff.file_path,

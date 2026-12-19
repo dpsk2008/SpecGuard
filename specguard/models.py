@@ -31,6 +31,8 @@ class FunctionDiff:
     params: List[ParamSpec] = field(default_factory=list)
     old_lineno: int = 1
     new_lineno: int = 1
+    old_root: Optional[str] = None
+    new_root: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ class BlastRadiusCaller:
     handles_exception: bool = False
     is_entrypoint: bool = False
     risk_level: str = "MEDIUM"  # "HIGH" | "MEDIUM" | "LOW"
+    confidence: str = "high"  # "high" | "low"
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,9 @@ class FunctionVerificationResult:
     counterexample: Optional[Counterexample] = None
     blast_radius: Optional[BlastRadiusReport] = None
     error: Optional[str] = None
+    inconclusive_reason: Optional[str] = None
+    seed: Optional[int] = None
+    accepted: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,16 +151,23 @@ class VerificationReport:
     head_ref: str
     results: List[FunctionVerificationResult] = field(default_factory=list)
     sql_findings: List[QueryFinding] = field(default_factory=list)
+    contract_breaks: List[ContractBreak] = field(default_factory=list)
     ai_summary: Optional[str] = None
 
     @property
     def passed(self) -> bool:
-        funcs_ok = all(r.passed for r in self.results)
+        funcs_ok = all(r.passed or r.inconclusive_reason is not None or r.accepted for r in self.results)
         sql_ok = all(f.severity != "CRITICAL" for f in self.sql_findings)
-        return funcs_ok and sql_ok
+        return funcs_ok and sql_ok and not self.contract_breaks
 
     @property
     def failure_count(self) -> int:
-        func_fails = sum(1 for r in self.results if not r.passed)
+        func_fails = sum(
+            1 for r in self.results if not r.passed and r.inconclusive_reason is None and not r.accepted
+        )
         sql_fails = sum(1 for f in self.sql_findings if f.severity == "CRITICAL")
-        return func_fails + sql_fails
+        return func_fails + sql_fails + len(self.contract_breaks)
+
+    @property
+    def inconclusive_count(self) -> int:
+        return sum(1 for r in self.results if r.inconclusive_reason is not None)

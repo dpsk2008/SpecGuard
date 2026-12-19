@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -16,6 +17,7 @@ from specguard.models import (
     FunctionVerificationResult,
 )
 
+_BUILTIN_NAMES = set(dir(builtins))
 _IGNORED_DIRS = {".venv", "venv", ".git", "__pycache__", "node_modules", "build", "dist", ".pytest_cache"}
 _ENTRYPOINT_DECORATOR_HINTS = {"route", "get", "post", "put", "delete", "patch", "task", "shared_task", "command"}
 _EXCEPTION_PARENTS = {
@@ -99,8 +101,16 @@ class _FunctionCallVisitor(ast.NodeVisitor):
 class RepoCallGraph:
     """Directed cross-module call graph for a Python repository."""
 
-    def __init__(self, graph: nx.DiGraph) -> None:
+    def __init__(self, graph: nx.DiGraph, calls_total: int = 0, calls_resolved: int = 0) -> None:
         self.nx_graph = graph
+        self.calls_total = calls_total
+        self.calls_resolved = calls_resolved
+
+    @property
+    def coverage_pct(self) -> int:
+        if self.calls_total == 0:
+            return 100
+        return round((self.calls_resolved / self.calls_total) * 100)
 
     @classmethod
     def from_repo(cls, repo_path: str | Path) -> "RepoCallGraph":
@@ -132,19 +142,31 @@ class RepoCallGraph:
             defined_nodes[rel_str] = {}
 
             for node in tree.body:
-                if isinstance(node, ast.FunctionDef):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     node_id = f"{rel_str}::{node.name}"
                     defined_nodes[rel_str][node.name] = node_id
                     is_entry = node.name == "main" or any(_decorator_is_entrypoint(d) for d in node.decorator_list)
                     graph.add_node(node_id, file_path=rel_str, qualname=node.name, is_entrypoint=is_entry)
                 elif isinstance(node, ast.ClassDef):
                     for item in node.body:
-                        if isinstance(item, ast.FunctionDef):
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             qual = f"{node.name}.{item.name}"
                             node_id = f"{rel_str}::{qual}"
                             defined_nodes[rel_str][qual] = node_id
                             is_entry = any(_decorator_is_entrypoint(d) for d in item.decorator_list)
                             graph.add_node(node_id, file_path=rel_str, qualname=qual, is_entrypoint=is_entry)
+
+        # Build unique method-name index for low-confidence obj.method() resolution
+        method_name_counts: Dict[str, List[str]] = {}
+        for nid, data in graph.nodes(data=True):
+            qname = str(data.get("qualname", ""))
+            if "." in qname:
+                mname = qname.split(".", 1)[1]
+                method_name_counts.setdefault(mname, []).append(nid)
+        unique_methods = {m: nids[0] for m, nids in method_name_counts.items() if len(nids) == 1}
+
+        calls_total = 0
+        calls_resolved = 0
 
         # Second pass: resolve imports and call sites
         for rel_str, tree in parsed_trees.items():
@@ -177,49 +199,61 @@ class RepoCallGraph:
             def _resolve_call(
                 call_node: ast.Call,
                 cur_class: Optional[str],
-            ) -> Optional[str]:
+            ) -> Tuple[Optional[str], str, bool]:
+                """Return (callee_id, confidence, is_builtin)."""
                 func = call_node.func
                 if isinstance(func, ast.Name):
+                    if func.id in _BUILTIN_NAMES:
+                        return None, "high", True
                     if cur_class and f"{cur_class}.{func.id}" in defined_nodes[rel_str]:
-                        return defined_nodes[rel_str][f"{cur_class}.{func.id}"]
+                        return defined_nodes[rel_str][f"{cur_class}.{func.id}"], "high", False
                     if func.id in defined_nodes[rel_str]:
-                        return defined_nodes[rel_str][func.id]
+                        return defined_nodes[rel_str][func.id], "high", False
                     if func.id in symbol_imports:
-                        return symbol_imports[func.id]
+                        return symbol_imports[func.id], "high", False
+                    return None, "high", False
                 elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
                     base_name = func.value.id
                     if base_name == "self" and cur_class:
                         target = f"{cur_class}.{func.attr}"
                         if target in defined_nodes[rel_str]:
-                            return defined_nodes[rel_str][target]
+                            return defined_nodes[rel_str][target], "high", False
                     if base_name in module_imports:
                         target_rel = module_imports[base_name]
                         if func.attr in defined_nodes.get(target_rel, {}):
-                            return defined_nodes[target_rel][func.attr]
-                return None
+                            return defined_nodes[target_rel][func.attr], "high", False
+                    if func.attr in unique_methods:
+                        return unique_methods[func.attr], "low", False
+                return None, "high", False
 
-            def _visit_func(func_node: ast.FunctionDef, qualname: str, cur_class: Optional[str]) -> None:
+            def _visit_func(func_node: ast.AST, qualname: str, cur_class: Optional[str]) -> None:
+                nonlocal calls_total, calls_resolved
                 caller_id = f"{rel_str}::{qualname}"
                 visitor = _FunctionCallVisitor()
                 visitor.visit(func_node)
                 for call_node, caught in visitor.calls:
-                    callee_id = _resolve_call(call_node, cur_class)
+                    callee_id, conf, is_builtin = _resolve_call(call_node, cur_class)
+                    if not is_builtin:
+                        calls_total += 1
                     if callee_id and callee_id != caller_id:
+                        calls_resolved += 1
                         existing = graph.get_edge_data(caller_id, callee_id)
                         if existing:
                             existing["caught_exceptions"].update(caught)
+                            if conf == "high":
+                                existing["confidence"] = "high"
                         else:
-                            graph.add_edge(caller_id, callee_id, caught_exceptions=set(caught))
+                            graph.add_edge(caller_id, callee_id, caught_exceptions=set(caught), confidence=conf)
 
             for node in tree.body:
-                if isinstance(node, ast.FunctionDef):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     _visit_func(node, node.name, None)
                 elif isinstance(node, ast.ClassDef):
                     for item in node.body:
-                        if isinstance(item, ast.FunctionDef):
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             _visit_func(item, f"{node.name}.{item.name}", node.name)
 
-        return cls(graph)
+        return cls(graph, calls_total=calls_total, calls_resolved=calls_resolved)
 
 
 def _check_static_contract_breaks(
@@ -231,7 +265,9 @@ def _check_static_contract_breaks(
     breaks: List[ContractBreak] = []
     old_fn = ast.parse(diff.old_source).body[0]
     new_fn = ast.parse(diff.new_source).body[0]
-    if not isinstance(old_fn, ast.FunctionDef) or not isinstance(new_fn, ast.FunctionDef):
+    if not isinstance(old_fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not isinstance(
+        new_fn, (ast.FunctionDef, ast.AsyncFunctionDef)
+    ):
         return breaks
 
     old_args = [a.arg for a in old_fn.args.args if a.arg not in ("self", "cls")]
@@ -308,14 +344,17 @@ def analyze_blast_radius(
         path = nx.shortest_path(g, source=caller_id, target=target_id)
         hops = len(path) - 1
 
-        # Check if any edge along the call path catches the regressed exception
+        # Check if any edge along the call path catches the regressed exception, and track confidence
         handles_exc = False
-        if regressed_exc:
-            for u, v in zip(path, path[1:]):
-                caught = g.get_edge_data(u, v, default={}).get("caught_exceptions", set())
+        path_confidence = "high"
+        for u, v in zip(path, path[1:]):
+            edge = g.get_edge_data(u, v, default={})
+            if edge.get("confidence", "high") == "low":
+                path_confidence = "low"
+            if regressed_exc:
+                caught = edge.get("caught_exceptions", set())
                 if _edge_catches_exception(caught, regressed_exc):
                     handles_exc = True
-                    break
 
         node_data = g.nodes[caller_id]
         is_entry = bool(node_data.get("is_entrypoint", False))
@@ -339,6 +378,7 @@ def analyze_blast_radius(
                 handles_exception=handles_exc,
                 is_entrypoint=is_entry,
                 risk_level=risk,
+                confidence=path_confidence,
             )
         )
 
